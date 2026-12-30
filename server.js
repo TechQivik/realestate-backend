@@ -36,6 +36,22 @@ cloudinary.config({
 await mongoose.connect(url);
 const { Schema, model } = mongoose;
 const User = model('User', new Schema({ email: { type: String, unique: true }, password: String, role: { type: String, default: 'user' }, name: String, until: Date, disabled: Boolean, adminId: Schema.Types.ObjectId }));
+if (production && !(await User.exists({ role: 'superadmin' }))) {
+  const email = String(process.env.BOOTSTRAP_SUPERADMIN_EMAIL ?? '').trim().toLowerCase();
+  const password = String(process.env.BOOTSTRAP_SUPERADMIN_PASSWORD ?? '');
+  if (!email && !password) {
+    console.warn('No superadmin exists yet. Set BOOTSTRAP_SUPERADMIN_EMAIL and BOOTSTRAP_SUPERADMIN_PASSWORD to create the first one.');
+  } else {
+    if (!email || !email.includes('@') || password.length < 12) {
+      throw new Error('Set a valid BOOTSTRAP_SUPERADMIN_EMAIL and a BOOTSTRAP_SUPERADMIN_PASSWORD of at least 12 characters.');
+    }
+    if (await User.exists({ email })) {
+      throw new Error('Bootstrap superadmin email already belongs to another account. Choose a new email or resolve the account in MongoDB.');
+    }
+    await User.create({ name: 'Super Admin', email, password: await bcrypt.hash(password, 12), role: 'superadmin' });
+    console.log('Initial superadmin account created. Sign in at /superadmin and change its password.');
+  }
+}
 const Property = model('Property', new Schema({
   title: { type: String, required: true }, area: { type: String, required: true },
   bhk: { type: Number, default: 0 }, type: { type: String, default: 'Flat' }, listing: { type: String, default: 'Sale' }, price: { type: Number, required: true, min: 1 },
@@ -133,6 +149,15 @@ app.post('/api/login', async (req, res) => {
   res.json({ ...reply(u), subscriptionActive: u.role === 'user' ? true : active(u) });
 });
 app.get('/api/session', auth, async (req, res) => res.json({ role: req.user.role, email: req.user.email, until: req.user.until, subscriptionActive: req.user.role === 'admin' ? active(req.user) : true }));
+app.post('/api/password', auth, async (req, res) => {
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+  if (newPassword.length < 12) return res.status(400).json({ error: 'New password must be at least 12 characters.' });
+  if (!(await bcrypt.compare(currentPassword, req.user.password))) return res.status(401).json({ error: 'Current password is incorrect.' });
+  req.user.password = await bcrypt.hash(newPassword, 12);
+  await req.user.save();
+  res.json({ message: 'Password changed. Sign in again with your new password.' });
+});
 const areaParts = value => [...new Set(String(value ?? '').split(',').map(part => part.trim()).filter(part => part.length > 2 && !/^\d+$/.test(part) && !['tamil nadu', 'india'].includes(part.toLowerCase())))];
 const sameArea = (left, right) => areaParts(left).some(a => areaParts(right).some(b => a.toLowerCase() === b.toLowerCase() || a.toLowerCase().includes(b.toLowerCase()) || b.toLowerCase().includes(a.toLowerCase())));
 app.get('/api/properties', async (req, res) => {
@@ -195,10 +220,24 @@ app.post('/api/enquiries', auth, async (req, res) => {
 });
 app.get('/api/enquiries', auth, async (req, res) =>
   res.json(await Enquiry.find(req.user.role === 'superadmin' ? {} : { $or: [{ owner: req.user.id }, { sender: req.user.id }] }).sort('-_id').populate('property', 'title')));
-app.get('/api/pending', auth, boss, async (req, res) => res.json(await Property.find({ status: 'pending' })));
-app.patch('/api/properties/:id', auth, boss, async (req, res) => {
-  await Property.findByIdAndUpdate(req.params.id, { status: req.body?.approve ? 'approved' : 'rejected' });
-  res.json({ message: 'Done' });
+app.get('/api/pending', auth, admin, async (req, res) => {
+  const filter = { status: 'pending' };
+  if (req.user.role !== 'superadmin') {
+    const subscribers = await User.find({ role: 'user', adminId: req.user._id }).distinct('_id');
+    filter.owner = { $in: subscribers };
+  }
+  res.json(await Property.find(filter).sort('-_id'));
+});
+app.patch('/api/properties/:id', auth, admin, async (req, res) => {
+  if (typeof req.body?.approve !== 'boolean') return res.status(400).json({ error: 'Choose approve or reject.' });
+  const filter = { _id: req.params.id, status: 'pending' };
+  if (req.user.role !== 'superadmin') {
+    const subscribers = await User.find({ role: 'user', adminId: req.user._id }).distinct('_id');
+    filter.owner = { $in: subscribers };
+  }
+  const updated = await Property.findOneAndUpdate(filter, { status: req.body.approve ? 'approved' : 'rejected' }, { new: true });
+  if (!updated) return res.status(404).json({ error: 'Pending property not found or not assigned to your business.' });
+  res.json({ message: req.body.approve ? 'Property approved and published.' : 'Property rejected.' });
 });
 async function llm(system, text) {
   const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
@@ -299,9 +338,11 @@ const reach = async u => u.role === 'superadmin' ? { role: { $ne: 'superadmin' }
 app.get('/api/accounts', auth, admin, async (req, res) => res.json(await User.find(await reach(req.user)).select('-password').sort('-_id')));
 app.post('/api/admins', auth, boss, async (req, res) => {
   const { name, email, password, months } = req.body ?? {};
-  if (!email || String(password ?? '').length < 8 || !(Number(months) > 0)) return res.status(400).json({ error: 'Enter email, 8+ character password and plan' });
-  await User.create({ name, email: String(email), password: await bcrypt.hash(String(password), 10), role: 'admin', until: addMonths(null, Number(months)) });
-  res.json({ message: 'Admin created' });
+  const normalizedEmail = String(email ?? '').trim().toLowerCase();
+  if (!normalizedEmail.includes('@') || String(password ?? '').length < 12 || !(Number(months) > 0)) return res.status(400).json({ error: 'Enter a valid email, a 12+ character password, and a subscription plan.' });
+  if (await User.exists({ email: normalizedEmail })) return res.status(409).json({ error: 'An account already uses this email.' });
+  await User.create({ name: String(name ?? '').trim(), email: normalizedEmail, password: await bcrypt.hash(String(password), 12), role: 'admin', until: addMonths(null, Number(months)) });
+  res.status(201).json({ message: 'Admin created. Share the temporary password privately; they can change it from Security.' });
 });
 app.patch('/api/accounts/:id', auth, admin, async (req, res) => {
   const u = await User.findOne({ $and: [{ _id: req.params.id }, await reach(req.user)] });
