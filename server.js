@@ -6,6 +6,8 @@ import jwt from 'jsonwebtoken';
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import multer from 'multer';
+import { v2 as cloudinary } from 'cloudinary';
 
 // Local demo only. Set MONGO_URL and JWT_SECRET before going live.
 try { process.loadEnvFile(); } catch {}
@@ -26,12 +28,18 @@ if (!process.env.JWT_SECRET && !existsSync('.secret')) {
   writeFileSync('.secret', randomBytes(32).toString('hex'));
 }
 const SECRET = process.env.JWT_SECRET || readFileSync('.secret', 'utf8');
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET
+});
 await mongoose.connect(url);
 const { Schema, model } = mongoose;
 const User = model('User', new Schema({ email: { type: String, unique: true }, password: String, role: { type: String, default: 'user' }, name: String, until: Date, disabled: Boolean, adminId: Schema.Types.ObjectId }));
 const Property = model('Property', new Schema({
   title: { type: String, required: true }, area: { type: String, required: true },
   bhk: { type: Number, default: 0 }, type: { type: String, default: 'Flat' }, listing: { type: String, default: 'Sale' }, price: { type: Number, required: true, min: 1 },
+  images: { type: [String], default: [] }, panorama: { type: String, default: '' },
   status: { type: String, default: 'pending' }, owner: Schema.Types.ObjectId }));
 const Enquiry = model('Enquiry', new Schema({ property: { type: Schema.Types.ObjectId, ref: 'Property' }, email: String, phone: { type: String, match: /^\d{10}$/, required: true }, owner: Schema.Types.ObjectId, sender: Schema.Types.ObjectId }));
 const Rent = model('Rent', new Schema({ owner: Schema.Types.ObjectId, tenant: { type: String, required: true }, property: { type: String, required: true }, amount: { type: Number, required: true, min: 1 }, paid: [String] }));
@@ -61,6 +69,26 @@ const addMonths = (from, m) => { const d = new Date(Math.max(Date.now(), from?.g
 
 const app = express();
 app.use(cors({ origin: production ? allowedOrigins : true }), express.json());
+const propertyUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 9, fields: 12 },
+  fileFilter: (req, file, done) => {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) return done(new Error('Upload JPG, PNG, or WebP images only.'));
+    done(null, true);
+  }
+}).fields([{ name: 'images', maxCount: 8 }, { name: 'panorama', maxCount: 1 }]);
+const parsePropertyUpload = (req, res, next) => propertyUpload(req, res, error => {
+  if (!error) return next();
+  const status = error instanceof multer.MulterError ? (error.code === 'LIMIT_FILE_SIZE' || error.code === 'LIMIT_FILE_COUNT' ? 413 : 400) : 400;
+  return res.status(status).json({ error: error.message || 'Invalid property photo upload.' });
+});
+const uploadImage = (file, folder) => new Promise((resolve, reject) => {
+  const stream = cloudinary.uploader.upload_stream({ folder, resource_type: 'image' }, (error, result) => {
+    if (error) reject(error);
+    else resolve({ url: result.secure_url, publicId: result.public_id });
+  });
+  stream.end(file.buffer);
+});
 app.get('/healthz', (req, res) => res.json({ ok: true, database: mongoose.connection.readyState === 1 }));
 const reply = u => ({ token: jwt.sign({ id: u.id, email: u.email, role: u.role }, SECRET, { expiresIn: '7d' }), role: u.role, email: u.email, until: u.until, subscriptionActive: u.role === 'admin' ? active(u) : true });
 const auth = async (req, res, next) => {
@@ -119,10 +147,38 @@ app.get('/api/properties', async (req, res) => {
   if (min || max) f.price = { ...(min && { $gte: Number(min) }), ...(max && { $lte: Number(max) }) };
   res.json(await Property.find(f).select('-owner').limit(50));
 });
-app.post('/api/properties', auth, async (req, res) => {
+app.post('/api/properties', auth, parsePropertyUpload, async (req, res) => {
   const { title, area, bhk, price, type, listing } = req.body ?? {}, isAdmin = isStaff(req.user);
-  await Property.create({ title, area, bhk: bhk || 0, price, type, listing, owner: req.user.id, status: isAdmin ? 'approved' : 'pending' });
-  res.status(201).json({ message: isAdmin ? 'Property published' : 'Submitted for admin approval' });
+  const files = req.files ?? {};
+  const images = files.images ?? [], panorama = files.panorama?.[0];
+  if (!String(title ?? '').trim() || !String(area ?? '').trim() || !(Number(price) > 0)) return res.status(400).json({ error: 'Enter a property title, locality, and valid price.' });
+  if ((images.length || panorama) && !(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET)) {
+    return res.status(503).json({ error: 'Property image storage is not configured. Add Cloudinary credentials to the backend environment.' });
+  }
+  let uploaded = [];
+  try {
+    const results = await Promise.allSettled([
+      ...images.map(file => uploadImage(file, 'realestate/listings')),
+      ...(panorama ? [uploadImage(panorama, 'realestate/panoramas')] : [])
+    ]);
+    uploaded = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    const imageUrls = uploaded.slice(0, images.length).map(asset => asset.url);
+    const panoramaUrl = panorama ? uploaded[images.length]?.url : '';
+    await Property.create({
+      title: String(title).trim(), area: String(area).trim(), bhk: bhk || 0,
+      price: Number(price), type, listing, images: imageUrls, panorama: panoramaUrl,
+      owner: req.user.id, status: isAdmin ? 'approved' : 'pending'
+    });
+    res.status(201).json({ message: isAdmin ? 'Property published' : 'Submitted for admin approval' });
+  } catch (error) {
+    console.error('Property image upload failed:', error.message);
+    await Promise.all(uploaded.map(asset => cloudinary.uploader.destroy(asset.publicId).catch(cleanupError => {
+      console.error('Cloudinary cleanup failed:', cleanupError.message);
+    })));
+    res.status(502).json({ error: 'Could not upload property photos. Check Cloudinary configuration and try again.' });
+  }
 });
 app.post('/api/enquiries', auth, async (req, res) => {
   if (!/^\d{10}$/.test(String(req.body?.phone))) return res.status(400).json({ error: 'Enter a 10-digit mobile number' });
