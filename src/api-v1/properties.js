@@ -14,13 +14,14 @@ export const summary = p => {
   const transactionType = p.listing === 'Rent' ? 'RENT' : 'SALE', { unit, priceUnit } = TRANSACTIONS[transactionType];
   return {
     id: String(p._id), title: p.title, category: CATEGORY_OF[p.type] ?? 'OTHER', transactionType, bedrooms: p.bhk ?? 0,
+    bathrooms: p.bathrooms ?? 0, areaSqft: p.areaSqft ?? 0, possession: p.possession ?? '', sample: Boolean(p.sample),
     price: { amount: Math.round(p.price * unit), currency: 'INR', priceUnit },
     location: { locality: p.area },
     media: { coverImage: p.images?.[0] ?? null, has360Tour: Boolean(p.panorama) },
     listedAt: p._id.getTimestamp().toISOString()
   };
 };
-const detail = p => ({ ...summary(p), media: { ...summary(p).media, images: p.images ?? [], panorama: p.panorama || null } });
+const detail = p => ({ ...summary(p), description: p.description ?? '', media: { ...summary(p).media, images: p.images ?? [], panorama: p.panorama || null } });
 
 const parse = (query, areaParts) => {
   const q = strings(query, FILTERS), fields = {};
