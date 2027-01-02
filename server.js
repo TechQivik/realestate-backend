@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
+import { listingRoutes } from './listings.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
@@ -54,11 +55,14 @@ if (production && !(await User.exists({ role: 'superadmin' }))) {
     console.log('Initial superadmin account created. Sign in at /superadmin and change its password.');
   }
 }
+const submitted = function () { return this.status !== 'draft'; };
+// status: draft, pending, approved, rejected or archived (removed by its owner)
 const Property = model('Property', new Schema({
-  title: { type: String, required: true }, area: { type: String, required: true },
-  bhk: { type: Number, default: 0 }, type: { type: String, default: 'Flat' }, listing: { type: String, default: 'Sale' }, price: { type: Number, required: true, min: 1 },
+  title: { type: String, required: submitted, default: '' }, area: { type: String, required: submitted, default: '' },
+  bhk: { type: Number, default: 0 }, type: { type: String, default: 'Flat' }, listing: { type: String, default: 'Sale' }, price: { type: Number, required: submitted, min: 1 },
   images: { type: [String], default: [] }, panorama: { type: String, default: '' },
-  status: { type: String, default: 'pending' }, owner: Schema.Types.ObjectId }));
+  rejectionReason: { type: String, select: false }, authorityConfirmedAt: { type: Date, select: false },
+  status: { type: String, default: 'pending' }, owner: Schema.Types.ObjectId }, { timestamps: true }));
 const Enquiry = model('Enquiry', new Schema({ property: { type: Schema.Types.ObjectId, ref: 'Property' }, email: String, phone: { type: String, match: /^\d{10}$/, required: true }, owner: Schema.Types.ObjectId, sender: Schema.Types.ObjectId }));
 const Rent = model('Rent', new Schema({ owner: Schema.Types.ObjectId, tenant: { type: String, required: true }, property: { type: String, required: true }, amount: { type: Number, required: true, min: 1 }, paid: [String] }));
 
@@ -213,7 +217,7 @@ app.post('/api/properties', auth, parsePropertyUpload, async (req, res) => {
 app.post('/api/enquiries', auth, async (req, res) => {
   if (!/^\d{10}$/.test(String(req.body?.phone))) return res.status(400).json({ error: 'Enter a 10-digit mobile number' });
   const p = await Property.findById(req.body?.property);
-  if (!p) return res.status(404).json({ error: 'Property not found' });
+  if (p?.status !== 'approved') return res.status(404).json({ error: 'This property is no longer available' });
   if (p.owner) {
     const business = await User.findById(p.owner).select('role until disabled');
     if (business?.role === 'admin' && blocked(business)) return res.status(403).json({ error: 'This property is unavailable because the business subscription has expired.' });
@@ -240,8 +244,13 @@ app.patch('/api/properties/:id', auth, admin, async (req, res) => {
     const subscribers = await User.find({ role: 'user', adminId: req.user._id }).distinct('_id');
     filter.owner = { $in: subscribers };
   }
-  const updated = await Property.findOneAndUpdate(filter, { status: req.body.approve ? 'approved' : 'rejected' }, { new: true });
-  if (!updated) return res.status(404).json({ error: 'Pending property not found or not assigned to your business.' });
+  // When the reviewer's screen sends the version it showed, refuse if the owner has edited the listing since.
+  if (req.body.updatedAt) filter.updatedAt = new Date(req.body.updatedAt);
+  const reason = String(req.body.reason ?? '').trim().slice(0, 500);
+  const updated = await Property.findOneAndUpdate(filter, req.body.approve
+    ? { $set: { status: 'approved' }, $unset: { rejectionReason: 1 } }
+    : { $set: { status: 'rejected', rejectionReason: reason } }, { new: true });
+  if (!updated) return res.status(404).json({ error: 'This listing changed or is no longer pending. Check the latest version and try again.' });
   res.json({ message: req.body.approve ? 'Property approved and published.' : 'Property rejected.' });
 });
 async function llm(system, text) {
@@ -315,7 +324,7 @@ app.post('/api/ai/document', auth, async (req, res) => {
   res.json({ answer: `${answer}\n\nThis is an AI review, not legal advice. Have the original document checked by a qualified property lawyer.` });
 });
 app.get('/api/fraud', auth, boss, async (req, res) => {
-  const all = await Property.find().lean(), flags = [];
+  const all = await Property.find({ status: { $nin: ['draft', 'archived'] } }).lean(), flags = [];
   for (const p of all.filter(x => x.status === 'pending')) {
     if (all.some(o => String(o._id) !== String(p._id) && o.title.toLowerCase() === p.title.toLowerCase() && o.area === p.area)) flags.push(`${p.title}: possible duplicate`);
     const same = all.filter(o => o.status === 'approved' && o.listing === p.listing && o.bhk === p.bhk).map(o => o.price);
@@ -334,7 +343,7 @@ app.patch('/api/rents/:id', auth, async (req, res) => {
   res.json({ message: 'Marked as paid for this month' });
 });
 const mine = u => u.role === 'superadmin' ? {} : { owner: u._id };
-app.get('/api/mine', auth, admin, async (req, res) => res.json(await Property.find(mine(req.user)).sort('-_id')));
+listingRoutes({ app, Property, auth, isStaff, parseUpload: parsePropertyUpload, uploadImage });
 app.delete('/api/properties/:id', auth, admin, async (req, res) => {
   await Property.deleteOne({ _id: req.params.id, ...mine(req.user) });
   res.json({ message: 'Property removed' });
