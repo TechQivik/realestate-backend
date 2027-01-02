@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import { registerLeads, leadFields, ENQUIRY_FIELDS } from './leads.js';
 import mongoose from 'mongoose';
 import { listingRoutes } from './listings.js';
 import bcrypt from 'bcryptjs';
@@ -63,7 +64,7 @@ const Property = model('Property', new Schema({
   images: { type: [String], default: [] }, panorama: { type: String, default: '' },
   rejectionReason: { type: String, select: false }, authorityConfirmedAt: { type: Date, select: false },
   status: { type: String, default: 'pending' }, owner: Schema.Types.ObjectId }, { timestamps: true }));
-const Enquiry = model('Enquiry', new Schema({ property: { type: Schema.Types.ObjectId, ref: 'Property' }, email: String, phone: { type: String, match: /^\d{10}$/, required: true }, owner: Schema.Types.ObjectId, sender: Schema.Types.ObjectId }));
+const Enquiry = model('Enquiry', new Schema({ property: { type: Schema.Types.ObjectId, ref: 'Property' }, email: String, phone: { type: String, match: /^\d{10}$/, required: true }, owner: Schema.Types.ObjectId, sender: Schema.Types.ObjectId, ...leadFields }));
 const Rent = model('Rent', new Schema({ owner: Schema.Types.ObjectId, tenant: { type: String, required: true }, property: { type: String, required: true }, amount: { type: Number, required: true, min: 1 }, paid: [String] }));
 
 if (!process.env.MONGO_URL && !(await User.exists({ role: 'admin' }))) {
@@ -228,7 +229,8 @@ app.post('/api/enquiries', auth, async (req, res) => {
   res.status(201).json({ message: 'Enquiry sent. The owner will contact you.' });
 });
 app.get('/api/enquiries', auth, async (req, res) =>
-  res.json(await Enquiry.find(req.user.role === 'superadmin' ? {} : { $or: [{ owner: req.user.id }, { sender: req.user.id }] }).sort('-_id').populate('property', 'title')));
+  res.json(await Enquiry.find(req.user.role === 'superadmin' ? {} : { $or: [{ owner: req.user.id }, { sender: req.user.id }] }).select(ENQUIRY_FIELDS).sort('-_id').populate('property', 'title')));
+await registerLeads({ app, auth, blocked, User, Property, Enquiry });
 app.get('/api/pending', auth, admin, async (req, res) => {
   const filter = { status: 'pending' };
   if (req.user.role !== 'superadmin') {
