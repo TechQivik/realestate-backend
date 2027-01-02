@@ -8,6 +8,8 @@ import { randomBytes } from 'crypto';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
+import { createApiV1, errorHandler as apiV1Errors } from './src/api-v1/index.js';
+import { createSessions } from './src/api-v1/sessions.js';
 
 // Local demo only. Set MONGO_URL and JWT_SECRET before going live.
 try { process.loadEnvFile(); } catch {}
@@ -107,21 +109,30 @@ const uploadImage = (file, folder) => new Promise((resolve, reject) => {
 });
 app.get('/healthz', (req, res) => res.json({ ok: true, database: mongoose.connection.readyState === 1 }));
 const reply = u => ({ token: jwt.sign({ id: u.id, email: u.email, role: u.role }, SECRET, { expiresIn: '7d' }), role: u.role, email: u.email, until: u.until, subscriptionActive: u.role === 'admin' ? active(u) : true });
+const sessions = createSessions({ secret: SECRET });
+// adminId only records which business reviews a buyer's own listings. It must never decide whether the buyer can sign in.
+const linkBusiness = async u => {
+  if (u.role !== 'user' || u.adminId) return;
+  const previous = await Enquiry.findOne({ sender: u._id, owner: { $ne: null } }).sort('_id').select('owner');
+  if (previous) { u.adminId = previous.owner; await u.save(); }
+};
+// Accepts the website's 7-day token and the app's short access token.
+const authenticate = async header => {
+  const loggedOut = { status: 401, error: 'Please log in' };
+  let claims;
+  try { claims = jwt.verify(header?.split(' ')[1], SECRET); } catch { return loggedOut; }
+  if (!claims.id || claims.typ === 'refresh') return loggedOut;
+  if (claims.sid && !(await sessions.isActive(claims.sid))) return loggedOut;
+  const user = await User.findById(claims.id);
+  if (!user) return loggedOut;
+  await linkBusiness(user);
+  if (blocked(user)) return { status: 403, error: blocked(user) };
+  return { user };
+};
 const auth = async (req, res, next) => {
-  let id;
-  try { id = jwt.verify(req.headers.authorization?.split(' ')[1], SECRET).id; } catch { return res.status(401).json({ error: 'Please log in' }); }
-  const u = await User.findById(id);
-  if (!u) return res.status(401).json({ error: 'Please log in' });
-  if (u.role === 'user' && !u.adminId) {
-    const previous = await Enquiry.findOne({ sender: u._id, owner: { $ne: null } }).sort('_id').select('owner');
-    if (previous) { u.adminId = previous.owner; await u.save(); }
-  }
-  if (u.role === 'user' && u.adminId) {
-    const business = await User.findById(u.adminId).select('role until disabled');
-    if (business?.role === 'admin' && blocked(business)) return res.status(403).json({ error: 'The business subscription expired. Please ask the business admin to renew it.' });
-  }
-  if (blocked(u)) return res.status(403).json({ error: blocked(u) });
-  req.user = u; next();
+  const { user, status, error } = await authenticate(req.headers.authorization);
+  if (!user) return res.status(status).json({ error });
+  req.user = user; next();
 };
 const isStaff = u => u.role === 'admin' || u.role === 'superadmin';
 const admin = (req, res, next) => isStaff(req.user) ? next() : res.status(403).json({ error: 'Admin only' });
@@ -137,14 +148,7 @@ app.post('/api/login', async (req, res) => {
   if (!u || !(await bcrypt.compare(String(req.body?.password), u.password))) return res.status(401).json({ error: 'Wrong email or password' });
   const portal = req.body?.portal;
   if (portal === 'superadmin' ? u.role !== 'superadmin' : portal === 'admin' ? u.role !== 'admin' : isStaff(u)) return res.status(403).json({ error: isStaff(u) ? 'Use the correct staff sign-in page' : 'This is not an admin account' });
-  if (u.role === 'user' && !u.adminId) {
-    const previous = await Enquiry.findOne({ sender: u._id, owner: { $ne: null } }).sort('_id').select('owner');
-    if (previous) { u.adminId = previous.owner; await u.save(); }
-  }
-  if (u.role === 'user' && u.adminId) {
-    const business = await User.findById(u.adminId).select('role until disabled');
-    if (business?.role === 'admin' && blocked(business)) return res.status(403).json({ error: 'The business subscription expired. Please ask the business admin to renew it.' });
-  }
+  await linkBusiness(u);
   if (blocked(u)) return res.status(403).json({ error: blocked(u) });
   res.json({ ...reply(u), subscriptionActive: u.role === 'user' ? true : active(u) });
 });
@@ -156,6 +160,7 @@ app.post('/api/password', auth, async (req, res) => {
   if (!(await bcrypt.compare(currentPassword, req.user.password))) return res.status(401).json({ error: 'Current password is incorrect.' });
   req.user.password = await bcrypt.hash(newPassword, 12);
   await req.user.save();
+  await sessions.revokeAll(req.user._id);
   res.json({ message: 'Password changed. Sign in again with your new password.' });
 });
 const areaParts = value => [...new Set(String(value ?? '').split(',').map(part => part.trim()).filter(part => part.length > 2 && !/^\d+$/.test(part) && !['tamil nadu', 'india'].includes(part.toLowerCase())))];
@@ -358,6 +363,8 @@ app.patch('/api/accounts/:id', auth, admin, async (req, res) => {
   await u.save();
   res.json({ message: 'Account updated' });
 });
+app.use('/api/v1', createApiV1({ User, Property, sessions, authenticate, blocked, isStaff, areaParts }));
+app.use('/api/v1', apiV1Errors);
 app.use((err, req, res, next) => err.code === 11000 ? res.status(409).json({ error: 'This email is already registered' }) : res.status(400).json({ error: 'Something went wrong. Check your details.' }));
 const port = Number(process.env.PORT) || 5000;
 app.listen(port, () => console.log(`API ready on port ${port}`));
