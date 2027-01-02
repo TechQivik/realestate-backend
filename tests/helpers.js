@@ -14,7 +14,7 @@ const SERVER = process.env.TEST_SERVER_FILE || fileURLToPath(new URL('../server.
 export const PASSWORD = 'password-123';
 const freePort = () => new Promise(resolve => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 
-export async function startApi() {
+export async function startApi(extraEnv = {}) {
   // TEST_MONGO_URL is for machines that cannot download MongoDB. Use a local test server, never the live one.
   const memory = process.env.TEST_MONGO_URL ? null : await MongoMemoryServer.create();
   const uri = new URL(memory ? memory.getUri() : process.env.TEST_MONGO_URL);
@@ -22,7 +22,7 @@ export async function startApi() {
   const db = await mongoose.createConnection(uri.href).asPromise();
   const port = await freePort(), cwd = mkdtempSync(path.join(tmpdir(), 'api-test-'));
   const child = spawn(process.execPath, [SERVER], { cwd, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { PATH: process.env.PATH, MONGO_URL: uri.href, JWT_SECRET: 'test-secret', PORT: String(port) } });
+    env: { PATH: process.env.PATH, MONGO_URL: uri.href, JWT_SECRET: 'test-secret', PORT: String(port), ...extraEnv } });
   let log = '';
   await new Promise((resolve, reject) => {
     for (const stream of [child.stdout, child.stderr]) stream.on('data', text => { log += text; if (log.includes('API ready')) resolve(); });

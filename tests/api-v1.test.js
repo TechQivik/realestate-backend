@@ -135,7 +135,7 @@ test('one property shows its media and hides private fields', async () => {
   const home = await api.addProperty({ owner: business._id, images: ['https://img.test/a.jpg', 'https://img.test/b.jpg'], panorama: 'https://img.test/360.jpg' });
   const reply = await v1('GET', `/properties/${home._id}`);
   assert.equal(reply.status, 200);
-  assert.deepEqual(Object.keys(reply.body.data).sort(), ['bedrooms', 'category', 'id', 'listedAt', 'location', 'media', 'price', 'title', 'transactionType']);
+  assert.deepEqual(Object.keys(reply.body.data).sort(), ['areaSqft', 'bathrooms', 'bedrooms', 'category', 'description', 'id', 'listedAt', 'location', 'media', 'possession', 'price', 'sample', 'title', 'transactionType']);
   assert.equal(reply.body.data.media.images.length, 2);
   assert.equal(reply.body.data.media.panorama, 'https://img.test/360.jpg');
   assert.ok(!JSON.stringify(reply.body).includes(String(business._id)));

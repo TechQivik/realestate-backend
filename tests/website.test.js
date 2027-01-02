@@ -76,7 +76,7 @@ test('website register, login, search and staff calls keep their reply shapes', 
   await api.addProperty({ title: 'Rental', listing: 'Rent', price: 20000, area: 'Madurai' });
   const list = (await api.request('GET', '/api/properties?listing=Rent&area=Madurai')).body;
   assert.ok(Array.isArray(list));
-  assert.deepEqual(Object.keys(list[0]).sort(), ['_id', 'area', 'bhk', 'images', 'listing', 'panorama', 'price', 'status', 'title', 'type']);
+  assert.deepEqual(Object.keys(list[0]).sort(), ['_id', 'area', 'areaSqft', 'bathrooms', 'bhk', 'description', 'images', 'listing', 'panorama', 'possession', 'price', 'status', 'title', 'type']);
   assert.equal((await api.request('GET', '/api/ai/search?q=madurai')).status, 200);
   assert.deepEqual((await api.request('POST', '/api/ai/recommend', { body: { saved: [] } })).body, []);
 

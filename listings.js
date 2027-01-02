@@ -15,18 +15,42 @@ import { v2 as cloudinary } from 'cloudinary';
 
 export const TYPES = ['Flat', 'House/Villa', 'Plot', 'Commercial'];
 export const LISTINGS = ['Sale', 'Rent'];
+export const POSSESSION = ['Ready to Move', 'Under Construction'];
+const MAX_DESCRIPTION = 2000;
 const MAX_IMAGES = 8;
 // Design document 10.1: a material change to a published listing (price, ownership, RERA data or media)
-// goes back for review. Locality, property type, bedrooms and Sale/Rent are included because they change what is
-// being sold or what the price means. Only a title correction stays live.
-const MATERIAL = ['price', 'listing', 'area', 'type', 'bhk', 'images', 'panorama'];
-const OWNER_FIELDS = 'title area bhk type listing price images panorama status createdAt updatedAt +rejectionReason';
+// goes back for review. Locality, property type, rooms, size, possession, description and Sale/Rent are included
+// because they change what is being sold or what the price means. Only a title correction stays live.
+const MATERIAL = ['price', 'listing', 'area', 'type', 'bhk', 'bathrooms', 'areaSqft', 'possession', 'description', 'images', 'panorama'];
+const OWNER_FIELDS = 'title area bhk bathrooms areaSqft possession description type listing price sample images panorama status createdAt updatedAt +rejectionReason';
 
 class ListingError extends Error {
   constructor(status, code, message, fields) { super(message); Object.assign(this, { status, code, fields }); }
 }
 const notFound = () => new ListingError(404, 'NOT_FOUND', 'Listing not found.');
 const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// The optional details. Blank means "not stated". Problems are added to fields. Also used by POST /api/properties.
+export function readDetails(body, fields = {}) {
+  const values = {}, blank = key => body[key] === '' || body[key] === null;
+  if (body.bathrooms !== undefined) {
+    values.bathrooms = blank('bathrooms') ? 0 : Number(body.bathrooms);
+    if (!Number.isInteger(values.bathrooms) || values.bathrooms < 0 || values.bathrooms > 20) fields.bathrooms = 'Bathrooms must be a whole number from 0 to 20.';
+  }
+  if (body.areaSqft !== undefined) {
+    values.areaSqft = blank('areaSqft') ? 0 : Number(body.areaSqft);
+    if (!(values.areaSqft >= 0 && values.areaSqft <= 10000000)) fields.areaSqft = 'Enter the size in square feet.';
+  }
+  if (body.possession !== undefined) {
+    values.possession = blank('possession') ? '' : body.possession;
+    if (values.possession && !POSSESSION.includes(values.possession)) fields.possession = `Choose one of: ${POSSESSION.join(', ')}.`;
+  }
+  if (body.description !== undefined) {
+    values.description = typeof body.description === 'string' ? body.description.trim() : '';
+    if (values.description.length > MAX_DESCRIPTION) fields.description = `Description must be ${MAX_DESCRIPTION} characters or fewer.`;
+  }
+  return values;
+}
 
 // Reads only known fields, so status, owner and the rest can never be set by the client.
 function readFields(body, current) {
@@ -46,6 +70,7 @@ function readFields(body, current) {
     values.bhk = Number(body.bhk || 0);
     if (!Number.isInteger(values.bhk) || values.bhk < 0 || values.bhk > 20) fields.bhk = 'Bedrooms must be a whole number from 0 to 20.';
   }
+  Object.assign(values, readDetails(body, fields));
   for (const [key, allowed] of [['type', TYPES], ['listing', LISTINGS]]) {
     if (!has(key)) continue;
     values[key] = body[key];

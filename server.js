@@ -2,7 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import { registerLeads, leadFields, ENQUIRY_FIELDS } from './leads.js';
 import mongoose from 'mongoose';
-import { listingRoutes } from './listings.js';
+import { listingRoutes, readDetails } from './listings.js';
+import { sampleRoutes } from './samples/index.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
@@ -61,7 +62,9 @@ const submitted = function () { return this.status !== 'draft'; };
 const Property = model('Property', new Schema({
   title: { type: String, required: submitted, default: '' }, area: { type: String, required: submitted, default: '' },
   bhk: { type: Number, default: 0 }, type: { type: String, default: 'Flat' }, listing: { type: String, default: 'Sale' }, price: { type: Number, required: submitted, min: 1 },
+  bathrooms: { type: Number, default: 0 }, areaSqft: { type: Number, default: 0 }, possession: { type: String, default: '' }, description: { type: String, default: '' },
   images: { type: [String], default: [] }, panorama: { type: String, default: '' },
+  sample: Boolean, // Made-up listing from samples/. Not set on real ones.
   rejectionReason: { type: String, select: false }, authorityConfirmedAt: { type: Date, select: false },
   status: { type: String, default: 'pending' }, owner: Schema.Types.ObjectId }, { timestamps: true }));
 const Enquiry = model('Enquiry', new Schema({ property: { type: Schema.Types.ObjectId, ref: 'Property' }, email: String, phone: { type: String, match: /^\d{10}$/, required: true }, owner: Schema.Types.ObjectId, sender: Schema.Types.ObjectId, ...leadFields }));
@@ -94,7 +97,7 @@ const app = express();
 app.use(cors({ origin: production ? allowedOrigins : true }), express.json());
 const propertyUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024, files: 9, fields: 12 },
+  limits: { fileSize: 8 * 1024 * 1024, files: 9, fields: 20 },
   fileFilter: (req, file, done) => {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) return done(new Error('Upload JPG, PNG, or WebP images only.'));
     done(null, true);
@@ -180,13 +183,21 @@ app.get('/api/properties', async (req, res) => {
     f.area = { $regex: pattern, $options: 'i' };
   }
   if (min || max) f.price = { ...(min && { $gte: Number(min) }), ...(max && { $lte: Number(max) }) };
-  res.json(await Property.find(f).select('-owner').limit(50));
+  // Samples come last, so they never push a real listing out of the 50.
+  res.json(await Property.find(f).select('-owner').sort({ sample: 1, _id: 1 }).limit(50));
+});
+app.get('/api/properties/:id', async (req, res) => {
+  const found = mongoose.isValidObjectId(req.params.id) && await Property.findOne({ _id: req.params.id, status: 'approved' }).select('-owner');
+  if (!found) return res.status(404).json({ error: 'This property is no longer available' });
+  res.json(found);
 });
 app.post('/api/properties', auth, parsePropertyUpload, async (req, res) => {
   const { title, area, bhk, price, type, listing } = req.body ?? {}, isAdmin = isStaff(req.user);
   const files = req.files ?? {};
   const images = files.images ?? [], panorama = files.panorama?.[0];
   if (!String(title ?? '').trim() || !String(area ?? '').trim() || !(Number(price) > 0)) return res.status(400).json({ error: 'Enter a property title, locality, and valid price.' });
+  const problems = {}, details = readDetails(req.body ?? {}, problems);
+  if (Object.keys(problems).length) return res.status(400).json({ error: Object.values(problems)[0] });
   if ((images.length || panorama) && !(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET)) {
     return res.status(503).json({ error: 'Property image storage is not configured. Add Cloudinary credentials to the backend environment.' });
   }
@@ -202,7 +213,7 @@ app.post('/api/properties', auth, parsePropertyUpload, async (req, res) => {
     const imageUrls = uploaded.slice(0, images.length).map(asset => asset.url);
     const panoramaUrl = panorama ? uploaded[images.length]?.url : '';
     await Property.create({
-      title: String(title).trim(), area: String(area).trim(), bhk: bhk || 0,
+      ...details, title: String(title).trim(), area: String(area).trim(), bhk: bhk || 0,
       price: Number(price), type, listing, images: imageUrls, panorama: panoramaUrl,
       owner: req.user.id, status: isAdmin ? 'approved' : 'pending'
     });
@@ -219,6 +230,7 @@ app.post('/api/enquiries', auth, async (req, res) => {
   if (!/^\d{10}$/.test(String(req.body?.phone))) return res.status(400).json({ error: 'Enter a 10-digit mobile number' });
   const p = await Property.findById(req.body?.property);
   if (p?.status !== 'approved') return res.status(404).json({ error: 'This property is no longer available' });
+  if (p.sample) return res.status(409).json({ error: 'This is a sample property, so it cannot take enquiries.' });
   if (p.owner) {
     const business = await User.findById(p.owner).select('role until disabled');
     if (business?.role === 'admin' && blocked(business)) return res.status(403).json({ error: 'This property is unavailable because the business subscription has expired.' });
@@ -308,7 +320,8 @@ app.post('/api/ai/describe', auth, async (req, res) => {
 app.post('/api/ai/estimate', auth, async (req, res) => {
   const area = String(req.body?.area ?? '').trim(), bhk = Number(req.body?.bhk);
   if (!area || !(bhk > 0)) return res.status(400).json({ error: 'Enter a locality and bedroom count.' });
-  const all = await live(), sameBhk = all.filter(p => p.bhk === bhk);
+  // Sample prices are made up, so they must not shape an estimate.
+  const all = (await live()).filter(p => !p.sample), sameBhk = all.filter(p => p.bhk === bhk);
   const local = sameBhk.filter(p => sameArea(p.area, area));
   const set = local.length >= 2 ? local : sameBhk.length ? sameBhk : all.filter(p => p.area.toLowerCase() === area.toLowerCase());
   if (!set.length) return res.json({ answer: 'No approved sale listings are available for comparison yet. Try another locality or bedroom count.', confidence: 'unavailable', comparables: 0 });
@@ -326,7 +339,7 @@ app.post('/api/ai/document', auth, async (req, res) => {
   res.json({ answer: `${answer}\n\nThis is an AI review, not legal advice. Have the original document checked by a qualified property lawyer.` });
 });
 app.get('/api/fraud', auth, boss, async (req, res) => {
-  const all = await Property.find({ status: { $nin: ['draft', 'archived'] } }).lean(), flags = [];
+  const all = await Property.find({ status: { $nin: ['draft', 'archived'] }, sample: { $ne: true } }).lean(), flags = [];
   for (const p of all.filter(x => x.status === 'pending')) {
     if (all.some(o => String(o._id) !== String(p._id) && o.title.toLowerCase() === p.title.toLowerCase() && o.area === p.area)) flags.push(`${p.title}: possible duplicate`);
     const same = all.filter(o => o.status === 'approved' && o.listing === p.listing && o.bhk === p.bhk).map(o => o.price);
@@ -345,6 +358,7 @@ app.patch('/api/rents/:id', auth, async (req, res) => {
   res.json({ message: 'Marked as paid for this month' });
 });
 const mine = u => u.role === 'superadmin' ? {} : { owner: u._id };
+sampleRoutes({ app, auth, boss, Property });
 listingRoutes({ app, Property, auth, isStaff, parseUpload: parsePropertyUpload, uploadImage });
 app.delete('/api/properties/:id', auth, admin, async (req, res) => {
   await Property.deleteOne({ _id: req.params.id, ...mine(req.user) });

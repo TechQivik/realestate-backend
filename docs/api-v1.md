@@ -38,18 +38,21 @@ Every reply is `{ success, data, meta: { requestId }, error }`. On failure `data
 
 ```json
 { "id": "…", "title": "…", "category": "APARTMENT", "transactionType": "SALE", "bedrooms": 2,
+  "bathrooms": 2, "areaSqft": 1180, "possession": "Ready to Move", "sample": false,
   "price": { "amount": 6500000, "currency": "INR", "priceUnit": "TOTAL" },
   "location": { "locality": "Velachery" },
   "media": { "coverImage": "https://…", "has360Tour": true }, "listedAt": "2027-01-02T08:00:00.000Z" }
 ```
 
-`GET /properties/:id` returns the same with `media.images` (list) and `media.panorama` (URL or null). Anything not approved is a 404.
+`GET /properties/:id` returns the same with `description`, `media.images` (list) and `media.panorama` (URL or null). Anything not approved is a 404.
 
 Where this differs from the document, because of what is stored today:
 
 - The database has one "House/Villa" type, so `VILLA` and `INDEPENDENT_HOUSE` find the same homes and come back as `INDEPENDENT_HOUSE`. `COMMERCIAL` covers the document's office, shop, warehouse and industrial.
 - Address is one text field, so `city` only finds listings whose address mentions the city.
-- Floor area, verification and map position are not stored, so they are not returned, and `verifiedOnly` and `RELEVANCE` are refused.
+- `bathrooms` and `areaSqft` are 0, and `possession` and `description` are empty, when the owner has not stated them. Hide them then. For a plot, `areaSqft` is the land area.
+- `sample: true` marks a made-up listing from `samples/`. Label it clearly. It cannot take enquiries.
+- Verification and map position are not stored, so they are not returned, and `verifiedOnly` and `RELEVANCE` are refused.
 
 ## Saved homes (login needed)
 
